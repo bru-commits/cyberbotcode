@@ -1,4 +1,5 @@
 CyberBot Source-Available License (All Rights Reserved)
+Version 2.0.0
 
 Copyright (c) 2026 CyberByte Network™. All rights reserved.
 
@@ -8,9 +9,12 @@ open source release.
 
 You MAY:
   - Read and inspect this source code.
+  - View and fork this repository on GitHub, only to the extent GitHub's Terms
+    of Service allow for viewing and forking on GitHub.
   - Quote short excerpts when discussing, reviewing or reporting problems with
     the bot, with credit to the copyright holder.
-  - Report security issues or bugs to the copyright holder.
+  - Report security issues or bugs to the copyright holder at
+    cyberbyte.network@outlook.com.
 
 You MAY NOT, without prior written permission from the copyright holder:
   - Copy, run, host or deploy this code, in whole or in part, including as a
@@ -19,6 +23,12 @@ You MAY NOT, without prior written permission from the copyright holder:
   - Distribute, sublicense, sell or republish it, in whole or in part.
   - Use its name, branding or messages to present another bot as CyberBot or as
     affiliated with the copyright holder.
+
+Setup and deployment notes in this repository are documentation for the
+maintainers. They are not a grant of permission to run or host the code.
+
+Third-party libraries used by this project (such as discord.py and Flask) are
+covered by their own licenses, which are not changed by this license.
 
 No license or other right is granted except as stated above. All other rights
 are reserved by the copyright holder.
