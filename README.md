@@ -23,16 +23,3 @@
 | `docs/` | `API.md` (contract) and `DEPLOYMENT.md` |
 | `tests/` | `python -m unittest discover -s tests -t .` |
 
-## Quick start (bot)
-```
-pip install -r requirements.txt
-cp .env.example .env      # set DISCORD_TOKEN and REVIEW_FORUM_ID
-python bot.py
-```
-Then run `/setup` in your server. Keep anti-scam in dry-run while you tune it.
-
-## Dashboard
-See [`docs/DEPLOYMENT.md`](docs/DEPLOYMENT.md). The dashboard never sees the bot token or database. It signs in users with Discord and calls the bot's API with HMAC-signed requests, and the bot re-checks every user's permissions.
-
-## Security
-Never commit `.env`, `cyberbot.db` or a real `scammers.json`. Report vulnerabilities privately to the maintainers, not in public issues.
