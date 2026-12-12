@@ -1,12 +1,12 @@
-# Secrets and private data: never publish these
 .env
 *.db
 *.db-journal
-scammers.json
-.scammers-*.tmp
-
-# Python
+*.db-wal
+*.db-shm
 __pycache__/
 *.pyc
 .venv/
 venv/
+dashboard/.env
+dashboard/sessions.db
+.DS_Store

@@ -1,0 +1,65 @@
+# CyberBot anti-scam custom lists.  Lines starting with # are ignored.
+# Put several items on one line separated by commas, or one per line.
+# Restart the bot after editing. Mistakes are printed in the bot's console and the rest still loads.
+# The same lists can also come from .env, e.g.  ANTISCAM_TRUSTED_DOMAINS=mysite.com,partner.org
+#   (ANTISCAM_SHORTENERS, ANTISCAM_RISKY_TLDS, ANTISCAM_SCAM_WORDS, ANTISCAM_PUBLIC_SUFFIXES,
+#    ANTISCAM_DANGEROUS_EXTENSIONS, and ANTISCAM_PHRASES for words/phrases)
+#
+# Matching ignores capital letters and extra spaces, so "CHECK MY BI0" and "check   my bi0" are the same.
+# It does NOT turn 0 into o or 1 into i, so write each spelling you want caught.
+
+# ---------------------------------------------------------------------------
+# Your own scam phrases.   [phrases:<category>:<potential or high>]
+#   potential = logged / flagged for a human, never punished on its own  (recommended for anything chatty)
+#   high      = strong evidence; can trigger the actions you set in the dashboard
+# Categories: fake_giveaway, free_nitro, crypto_scam, investment_scam, impersonation, account_verification,
+#             credential_request, qr_scam, social_engineering, malicious_link, ...
+# ---------------------------------------------------------------------------
+
+# "Check my bio" bait, including the spellings used to dodge filters.
+[phrases:social_engineering:potential]
+check my bio, check my bi0, check my b1o, check my b!o
+look at my bio, look at my bi0
+see my bio, see my bi0
+link in my bio, link in my bi0
+dm me for free, dm for free nitro
+my page is in my bio
+
+[phrases:fake_giveaway:potential]
+free robux generator, free vbucks generator
+claim your reward, claim ur reward
+you have been selected
+
+[phrases:crypto_scam:potential]
+guaranteed profit, double your crypto, send btc get back
+
+[phrases:credential_request:high]
+send me your password, whats your 2fa code, give me your token
+
+# ---------------------------------------------------------------------------
+# Lists.  Remove the # in front of an entry to turn it on.
+# ---------------------------------------------------------------------------
+
+# Websites that are never flagged (your own sites, partners).
+[trusted_domains]
+# cyberbyte.example, partner.example
+
+# Link shorteners to treat as suspicious.
+[shorteners]
+# short.example
+
+# Domain endings that are often abused (write them without the dot).
+[risky_tlds]
+# xyz, top
+
+# Words that make a look-alike domain more suspicious (single words like nitro, airdrop).
+[scam_words]
+# boost
+
+# Sites where anyone can publish a page (so the whole address is not trusted).
+[public_suffixes]
+# mysite.example
+
+# File endings treated as dangerous programs (without the dot).
+[dangerous_extensions]
+# scr

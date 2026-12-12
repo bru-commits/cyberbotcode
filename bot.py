@@ -11,16 +11,21 @@ from discord import app_commands
 from discord.ext import commands, tasks
 from dotenv import load_dotenv
 
+import antiscam
+import antiscam_api
 import cyberbot_core as core
+from presence import PresenceManager
 
 # ------------------------------------------------------------------------------
 # 1. CONFIGURATION
 # ------------------------------------------------------------------------------
 load_dotenv()
+import antiscam_engine
+antiscam_engine.reload_custom()   # pick up .env values and antiscam_custom.txt
 TOKEN = os.getenv("DISCORD_TOKEN")
 
 # Forum channel where every report becomes its own post
-REVIEW_FORUM_ID = core.env_int("REVIEW_FORUM_ID")  # required, set it in .env
+REVIEW_FORUM_ID = core.env_int("REVIEW_FORUM_ID", 0)   # set in .env: the forum channel where reports are filed
 # Forum channel for help chats (optional; defaults to the review forum)
 HELP_FORUM_ID = core.env_int("HELP_FORUM_ID")
 # Server where bans are applied (defaults to the server that owns the review forum)
@@ -32,7 +37,9 @@ REVIEWER_ROLE_ID = core.env_int("REVIEWER_ROLE_ID")
 # Optional: replaces the default appeal instructions in the DM people get. Leave it unset to
 # use the built-in text, which points at the Appeal button.
 APPEAL_TEXT = os.getenv("APPEAL_TEXT") or None
-BOT_VERSION = "1.2.0"
+BOT_VERSION = "2.0.0"
+# Comma-separated IDs of partner servers; only the number is used (for the "Protecting N communities" status)
+PARTNER_SERVER_IDS = [p for p in (os.getenv("PARTNER_SERVER_IDS") or "").replace(" ", "").split(",") if p]
 
 ALERT_CHANNEL_NAME = "cyberbot-alerts"
 HONEYPOT_CHANNEL_NAME = core.DEFAULT_HONEYPOT_NAME
@@ -69,6 +76,13 @@ def utc(ts: Optional[int]) -> datetime.datetime:
 class CyberBot(commands.Bot):
     async def setup_hook(self):
         core.init_db()
+        try:
+            antiscam.init(self)  # anti-scam tables, review buttons and /scamcheck; never blocks startup
+        except Exception:
+            traceback.print_exc()
+            print("⚠️ Anti-scam failed to start; the rest of CyberBot is running without it.")
+        # The dashboard's API. It reports its own problems and never stops the bot from starting.
+        await antiscam_api.start(self, BOT_VERSION)
         # Case-panel buttons carry the case number in their custom_id, so they
         # keep working after a restart without re-registering every case.
         self.add_dynamic_items(CaseButton, AppealButton, AppealReviewButton, ChatButton)
@@ -81,7 +95,13 @@ class CyberBot(commands.Bot):
             print(f"❌ Error syncing commands: {exc}")
 
 
+    async def close(self):
+        await antiscam_api.stop()
+        await super().close()
+
+
 bot = CyberBot(command_prefix="!", intents=intents)
+presence_manager = PresenceManager(bot, core.presence_counts, len(PARTNER_SERVER_IDS))
 
 
 # ------------------------------------------------------------------------------
@@ -94,8 +114,6 @@ def is_bot_owner():
 
 
 async def get_review_forum() -> Optional[discord.ForumChannel]:
-    if REVIEW_FORUM_ID is None:
-        return None
     channel = bot.get_channel(REVIEW_FORUM_ID)
     if channel is None:
         try:
@@ -1241,7 +1259,7 @@ class DiscordActionIO:
     def guild(self) -> Optional[discord.Guild]:
         if ACTION_GUILD_ID:
             return bot.get_guild(ACTION_GUILD_ID)
-        forum = bot.get_channel(REVIEW_FORUM_ID) if REVIEW_FORUM_ID else None
+        forum = bot.get_channel(REVIEW_FORUM_ID)
         return forum.guild if forum is not None else None
 
     def unavailable_reason(self, action: str, user_id: Optional[int] = None) -> Optional[str]:
@@ -2336,10 +2354,8 @@ async def offer_chat_menu(message: discord.Message) -> None:
     )
 
 
-@bot.tree.command(name="help", description="Talk to a real person about a scam, cyberbullying or a question.")
-@app_commands.allowed_installs(guilds=True, users=True)
-@app_commands.allowed_contexts(guilds=True, dms=True, private_channels=True)
-async def help_cmd(interaction: discord.Interaction):
+async def open_support_menu(interaction: discord.Interaction) -> None:
+    """Offers the chat-type picker (or explains why a chat can't be opened) as a private message."""
     if core.chat_user_blocked(interaction.user.id):
         await interaction.response.send_message("❌ I can't open a chat for you right now.", ephemeral=True)
         return
@@ -2353,6 +2369,91 @@ async def help_cmd(interaction: discord.Interaction):
     await interaction.response.send_message(
         CHAT_PICK_TEXT, view=ChatModeView(interaction.user.id), ephemeral=True
     )
+
+
+class HelpView(discord.ui.View):
+    def __init__(self):
+        super().__init__(timeout=300)
+
+    @discord.ui.button(label="Talk to a person", emoji="💬", style=discord.ButtonStyle.primary)
+    async def talk(self, interaction: discord.Interaction, button: discord.ui.Button):
+        await open_support_menu(interaction)
+
+
+async def build_help_embed(user) -> discord.Embed:
+    """The help overview. Reviewer and owner commands only show up for people who can use them."""
+    owner = await bot.is_owner(user)
+    reviewer = owner or await user_is_reviewer(user)
+    embed = discord.Embed(
+        title="🛡️ CyberBot Help",
+        description=(
+            "I help communities fight scams and cyberbullying. Reports are reviewed by real people, "
+            "and confirmed scammers go on a shared blacklist that protects every server I'm in."
+        ),
+        color=0x5865F2,
+    )
+    if bot.user is not None:
+        embed.set_thumbnail(url=bot.user.display_avatar.url)
+    embed.add_field(
+        name="🚨  Report someone",
+        value=(
+            "Right-click (or long-press) a message → **Apps → Report to CyberBot**.\n"
+            "Right-click a user → **Apps → Report user to CyberBot**.\n"
+            "Prefer typing? Use `/report`.\n"
+            "-# Add more proof later with `/report-update`, or reply to my DM."
+        ),
+        inline=False,
+    )
+    embed.add_field(
+        name="⚖️  Appeal a decision",
+        value="Think I got it wrong? Press **Appeal** on the notice I sent you, or use `/appeal`. Each case can be appealed once.",
+        inline=False,
+    )
+    embed.add_field(
+        name="💬  Talk to a person",
+        value=(
+            "Scammed, being bullied, or just have a question? Press the button below or send me a DM. "
+            "A real person answers, though not instantly.\n"
+            "-# Cyberbullying chats can be anonymous."
+        ),
+        inline=False,
+    )
+    embed.add_field(
+        name="⚙️  Server admins",
+        value=(
+            "`/setup`: one panel for the alerts feed, honeypot, pre-ban, anti-scam and member scan.\n"
+            "`/scamcheck`: test what the anti-scam system makes of a message (nothing is punished).\n"
+            "`/security-status`: see which modules are on."
+        ),
+        inline=False,
+    )
+    if reviewer:
+        embed.add_field(
+            name="🔍  Reviewers",
+            value="`/cases`: case history for a user ID\n`/case`: the full file for one case",
+            inline=False,
+        )
+    if owner:
+        embed.add_field(
+            name="👑  Owner",
+            value=(
+                "`/alert`: broadcast a security alert\n"
+                "`/add-scammer` · `/remove-scammer`: edit the blacklist\n"
+                "`/server-links`: invite links for every server\n"
+                "`/help-status`: set or clear the “I'm away” note"
+            ),
+            inline=False,
+        )
+    embed.set_footer(text=f"CyberBot {BOT_VERSION}")
+    return embed
+
+
+@bot.tree.command(name="help", description="See what CyberBot can do and how to use it.")
+@app_commands.allowed_installs(guilds=True, users=True)
+@app_commands.allowed_contexts(guilds=True, dms=True, private_channels=True)
+async def help_cmd(interaction: discord.Interaction):
+    await interaction.response.defer(ephemeral=True)
+    await interaction.followup.send(embed=await build_help_embed(interaction.user), view=HelpView(), ephemeral=True)
 
 
 @bot.tree.command(name="help-status", description="[Owner Only] Set or clear the 'I'm away' note shown to new chats.")
@@ -2493,10 +2594,7 @@ async def case_cmd(interaction: discord.Interaction, case_id: int):
 async def startup_checks():
     forum = await get_review_forum()
     if forum is None:
-        print(
-            f"⚠️ Review forum ({REVIEW_FORUM_ID or 'REVIEW_FORUM_ID is not set'}) not found "
-            "or not a forum channel. Reports can't be filed."
-        )
+        print(f"⚠️ Review forum {REVIEW_FORUM_ID} not found or not a forum channel. Reports can't be filed.")
     else:
         perms = forum.permissions_for(forum.guild.me)
         needed = [
@@ -2524,6 +2622,7 @@ async def startup_checks():
 async def on_ready():
     global _startup_checked
     print(f"✅ Logged in as: {bot.user.name} (ID: {bot.user.id}) — CyberBot {BOT_VERSION}")
+    presence_manager.start()  # starts once; reconnects find it already running
     if not _startup_checked:
         _startup_checked = True
         await startup_checks()
@@ -2544,7 +2643,7 @@ async def on_tree_error(interaction: discord.Interaction, error: app_commands.Ap
 
 
 # ------------------------------------------------------------------------------
-# 12. ORIGINAL SERVER COMMANDS (setup, alert, scammer database, scan, status)
+# 12. SERVER COMMANDS (setup panel, alert, scammer database, status)
 # ------------------------------------------------------------------------------
 _honeypot_cfg: dict = {}  # guild id -> (channel id or None, punishment). No entry = never configured.
 HONEYPOT_PERMISSION = {
@@ -2720,85 +2819,569 @@ async def trigger_honeypot(message: discord.Message, action: str) -> None:
         )
 
 
-class SetupView(discord.ui.View):
-    def __init__(self):
-        super().__init__(timeout=180)
+# ------------------------------------------------------------------------------
+# 12a. /setup PANEL (alerts feed, honeypot, pre-ban and member scan in one place)
+# ------------------------------------------------------------------------------
+COLOR_IDLE = 0x5865F2     # nothing switched on yet
+COLOR_PARTIAL = 0xFEE75C  # some modules on
+COLOR_READY = 0x57F287    # everything on
+COLOR_ALERT = 0xED4245
+SETUP_TIMEOUT_SECONDS = 14 * 60  # an interaction token can edit its message for 15 minutes
+SETUP_MODULES = 4                # alerts feed, honeypot, pre-ban, anti-scam
 
-    @discord.ui.button(label="Configure Security Alerts", style=discord.ButtonStyle.primary, emoji="📢")
-    async def setup_alerts_button(self, interaction: discord.Interaction, button: discord.ui.Button):
-        guild = interaction.guild
-        existing = discord.utils.get(guild.text_channels, name=ALERT_CHANNEL_NAME)
-        if existing:
-            await interaction.response.send_message(
-                f"⚠️ The security alerts feed is already active in {existing.mention}.", ephemeral=True)
-            return
+HONEYPOT_HINTS = {
+    core.HONEYPOT_KICK: "Removes them from the server; they can rejoin",
+    core.HONEYPOT_BAN: "Permanent ban, and wipes their last hour of messages",
+    core.HONEYPOT_TIMEOUT: f"Mutes them for {core.HONEYPOT_TIMEOUT_HOURS} hours",
+    core.HONEYPOT_DELETE: "Only deletes the message, nothing else",
+}
+
+
+async def deploy_alerts_feed(guild: discord.Guild) -> discord.TextChannel:
+    channel = await guild.create_text_channel(
+        name=ALERT_CHANNEL_NAME,
+        topic="CyberBot Official Threat Intelligence & Security Alerts Feed",
+        reason="CyberBot setup",
+    )
+    embed = discord.Embed(
+        title="🛡️ CyberBot Security Alerts Feed",
+        description="This channel receives real-time scam warnings and global threat advisories.",
+        color=0x3498DB,
+        timestamp=now(),
+    )
+    embed.add_field(name="Status", value="🟢 Active & Monitoring", inline=True)
+    embed.set_footer(text="CyberBot Threat Intelligence")
+    welcome = await channel.send(embed=embed)
+    try:
+        await welcome.pin()
+    except discord.HTTPException:
+        pass
+    return channel
+
+
+async def audit_members(guild: discord.Guild) -> tuple:
+    """Checks the server's members against the blacklist. Returns (blacklist size, lines for each hit)."""
+    scammer_ids = {str(e.get("user_id")): e.get("reason", "") for e in core.load_scammers()["scammers"]}
+    if not scammer_ids:
+        return 0, []
+    if not guild.chunked:
+        await guild.chunk()  # make sure the full member list is cached
+    found = []
+    for member in guild.members:
+        sid = str(member.id)
+        if sid in scammer_ids:
+            found.append(f"• {member} ({sid}) — Reason: {scammer_ids[sid]}")
+    return len(scammer_ids), found
+
+
+class HoneypotNameModal(discord.ui.Modal, title="Create the honeypot channel"):
+    name = discord.ui.TextInput(
+        label="Channel name",
+        placeholder=core.DEFAULT_HONEYPOT_NAME,
+        default=core.DEFAULT_HONEYPOT_NAME,
+        required=False,
+        max_length=100,
+    )
+
+    def __init__(self, panel: "SetupView"):
+        super().__init__()
+        self.panel = panel
+
+    async def on_submit(self, interaction: discord.Interaction):
+        await interaction.response.defer()
+        self.panel.notice = await self.panel.make_honeypot(self.name.value)
+        await self.panel.refresh(interaction)
+
+    async def on_error(self, interaction: discord.Interaction, error: Exception):
+        traceback.print_exception(type(error), error, error.__traceback__)
         try:
-            channel = await guild.create_text_channel(
-                name=ALERT_CHANNEL_NAME,
-                topic="CyberBot Official Threat Intelligence & Security Alerts Feed",
+            if not interaction.response.is_done():
+                await interaction.response.defer()
+            self.panel.notice = "❌ Something went wrong creating the honeypot."
+            await self.panel.refresh(interaction)
+        except discord.HTTPException:
+            pass
+
+
+class SetupView(discord.ui.View):
+    """The whole /setup experience: one message that shows what is on and lets admins change it."""
+
+    def __init__(self, interaction: discord.Interaction):
+        super().__init__(timeout=SETUP_TIMEOUT_SECONDS)
+        self.last = interaction          # newest interaction; its token is what edits the message
+        self.guild_id = interaction.guild.id
+        self.user_id = interaction.user.id
+        self.mode = "main"               # "main" or "confirm_honeypot"
+        self.notice: Optional[str] = None
+        self.busy = False
+        self.punishment = honeypot_config(interaction.guild)[1]
+        self._scam: dict = {"mode": "off", "channel": None}
+        self._build()
+
+    async def load_scam(self) -> None:
+        """Reads the anti-scam state (it lives in the database, so this is async)."""
+        try:
+            self._scam = await antiscam.summary(self.guild)
+        except Exception:
+            traceback.print_exc()
+
+    # ----- state ---------------------------------------------------------------
+    @property
+    def guild(self) -> discord.Guild:
+        return bot.get_guild(self.guild_id) or self.last.guild
+
+    def _state(self) -> dict:
+        guild = self.guild
+        honeypot, action, _legacy = honeypot_config(guild)
+        return {
+            "alerts": discord.utils.get(guild.text_channels, name=ALERT_CHANNEL_NAME),
+            "honeypot": honeypot,
+            "honeypot_missing": honeypot is None and bool(_honeypot_cfg.get(guild.id, (None,))[0]),
+            "action": action,
+            "autoban": core.autoban_enabled(guild.id),
+        }
+
+    @staticmethod
+    def _can(interaction: discord.Interaction, *perms: str) -> bool:
+        have = getattr(interaction.user, "guild_permissions", None)
+        return have is not None and all(getattr(have, p) for p in perms)
+
+    # ----- rendering -----------------------------------------------------------
+    async def embed(self) -> discord.Embed:
+        if self.mode == "confirm_honeypot":
+            return self._confirm_embed()
+        guild, s = self.guild, self._state()
+        scam = self._scam
+        on = sum(bool(x) for x in (s["alerts"], s["honeypot"], s["autoban"], scam["mode"] != "off"))
+        filled = round(on / SETUP_MODULES * 10)
+        bar = "▰" * filled + "▱" * (10 - filled)
+        color = COLOR_READY if on == SETUP_MODULES else COLOR_PARTIAL if on else COLOR_IDLE
+
+        lines = []
+        if self.notice:
+            lines += ["> " + line for line in self.notice.splitlines()] + [""]
+        lines.append(f"`{bar}`  **{on} of {SETUP_MODULES}** modules on")
+        lines.append("-# Switch modules on or off with the buttons below. Changes apply instantly.")
+
+        embed = discord.Embed(title="🛡️ CyberBot Setup", description="\n".join(lines), color=color, timestamp=now())
+        embed.set_author(name=guild.name, icon_url=guild.icon.url if guild.icon else None)
+        if bot.user is not None:
+            embed.set_thumbnail(url=bot.user.display_avatar.url)
+
+        if s["alerts"]:
+            alerts = f"🟢 **On** · {s['alerts'].mention}\n-# Receives global threat advisories"
+        else:
+            alerts = f"⚫ **Off**\n-# Creates `#{ALERT_CHANNEL_NAME}`"
+        if s["honeypot"]:
+            honeypot = (f"🟢 **On** · {s['honeypot'].mention}\n"
+                        f"-# Punishment: {core.HONEYPOT_ACTIONS[s['action']]}")
+        elif s["honeypot_missing"]:
+            honeypot = "🟠 **Channel missing**\n-# Switch it on again to recreate it"
+        else:
+            honeypot = "⚫ **Off**\n-# A trap channel for spam bots"
+        if s["autoban"]:
+            autoban = f"🟢 **On**\n-# {len(core.blacklist_entries())} IDs on the blacklist"
+        else:
+            autoban = "⚫ **Off**\n-# Bans blacklisted users, even before they join"
+        embed.add_field(name="📢  Alerts feed", value=alerts, inline=True)
+        embed.add_field(name="🪤  Honeypot", value=honeypot, inline=True)
+        embed.add_field(name="🔨  Pre-ban", value=autoban, inline=True)
+        where = scam["channel"].mention if scam["channel"] else "no log channel"
+        if scam["mode"] == "active":
+            scam_text = f"🟢 **Active** · {where}\n-# Removes confirmed and likely scams"
+        elif scam["mode"] == "log_only":
+            scam_text = f"🟡 **Log-only** · {where}\n-# Reports scams, removes nothing yet"
+        else:
+            scam_text = "⚫ **Off**\n-# Spots scam links and messages, scores risk"
+        embed.add_field(name="🧠  Anti-scam", value=scam_text, inline=True)
+
+        forum = await get_review_forum()
+        if forum is None:
+            intake = "🔴 The review forum can't be reached, so reports can't be filed right now."
+        elif forum.guild.id == guild.id:
+            intake = f"🟢 Reports are reviewed in {forum.mention}"
+        else:
+            intake = "🟢 Reports are reviewed by the CyberBot team"
+        embed.add_field(name="📥  Report intake", value=intake, inline=False)
+
+        warnings = []
+        me = guild.me
+        if me is not None:
+            perms = me.guild_permissions
+            if not perms.manage_channels and not (s["alerts"] and s["honeypot"]):
+                warnings.append("**Manage Channels**: needed to create the alerts and honeypot channels")
+            if s["autoban"] and not perms.ban_members:
+                warnings.append("**Ban Members**: pre-ban can't work without it")
+            if scam["mode"] == "active" and not perms.manage_messages:
+                warnings.append("**Manage Messages**: needed to remove scam messages")
+            if s["honeypot"]:
+                attr, label = HONEYPOT_PERMISSION[s["action"]]
+                if not getattr(perms, attr):
+                    warnings.append(f"**{label}**: the honeypot's punishment can't work without it")
+        if warnings:
+            embed.add_field(name="⚠️  Needs attention",
+                            value="I'm missing permissions here:\n" + "\n".join("• " + w for w in warnings),
+                            inline=False)
+
+        embed.set_footer(text=f"CyberBot {BOT_VERSION} · Setup panel")
+        return embed
+
+    def _confirm_embed(self) -> discord.Embed:
+        channel, _action, _legacy = honeypot_config(self.guild)
+        where = channel.mention if channel else "The honeypot channel"
+        embed = discord.Embed(
+            title="🪤 Turn off the honeypot?",
+            description=(f"{where} will stop punishing people who post in it.\n\n"
+                         "Do you want to keep the channel or delete it?"),
+            color=COLOR_PARTIAL,
+            timestamp=now(),
+        )
+        embed.set_footer(text=f"CyberBot {BOT_VERSION} · Setup panel")
+        return embed
+
+    def _add(self, item: discord.ui.Item, callback) -> None:
+        item.callback = callback
+        self.add_item(item)
+
+    def _build(self) -> None:
+        """Rebuilds the buttons so their labels and colours match what is on right now."""
+        self.clear_items()
+        busy = self.busy
+        B, S = discord.ui.Button, discord.ButtonStyle
+        if self.mode == "confirm_honeypot":
+            self._add(B(label="Turn off, keep channel", style=S.secondary, emoji="🪤", disabled=busy, row=0),
+                      self._honeypot_off(delete_channel=False))
+            self._add(B(label="Turn off and delete channel", style=S.danger, emoji="🗑️", disabled=busy, row=0),
+                      self._honeypot_off(delete_channel=True))
+            self._add(B(label="Cancel", style=S.secondary, disabled=busy, row=0), self._back)
+            return
+
+        s = self._state()
+
+        def toggle(label: str, emoji: str, is_on: bool) -> discord.ui.Button:
+            return B(label=f"{label} · On" if is_on else label, emoji=emoji,
+                     style=S.success if is_on else S.secondary, disabled=busy, row=0)
+
+        self._add(toggle("Alerts feed", "📢", bool(s["alerts"])), self._on_alerts)
+        self._add(toggle("Honeypot", "🪤", bool(s["honeypot"])), self._on_honeypot)
+        self._add(toggle("Pre-ban", "🔨", s["autoban"]), self._on_autoban)
+        scam_mode = self._scam["mode"]
+        self._add(B(label={"off": "Anti-scam", "log_only": "Anti-scam · Log-only", "active": "Anti-scam · Active"}[scam_mode],
+                    emoji="🧠", style={"off": S.secondary, "log_only": S.primary, "active": S.success}[scam_mode],
+                    disabled=busy, row=0), self._on_scam)
+
+        current = self.punishment if self.punishment in core.HONEYPOT_ACTIONS else core.DEFAULT_HONEYPOT_ACTION
+        select = discord.ui.Select(
+            placeholder=f"Honeypot punishment: {core.HONEYPOT_ACTIONS[current]}",
+            options=[
+                discord.SelectOption(label=label, value=key, description=HONEYPOT_HINTS[key], default=key == current)
+                for key, label in core.HONEYPOT_ACTIONS.items()
+            ],
+            disabled=busy,
+            row=1,
+        )
+
+        async def on_punishment(interaction: discord.Interaction):
+            await self._on_punishment(interaction, select.values[0])
+
+        self._add(select, on_punishment)
+
+        mode_select = discord.ui.Select(
+            placeholder="Anti-scam mode: " + {"off": "off", "log_only": "log-only", "active": "active"}[scam_mode],
+            options=[
+                discord.SelectOption(label="Log-only", value="log_only", default=scam_mode == "log_only",
+                                     description="Reports what it finds, removes nothing. Best way to start."),
+                discord.SelectOption(label="Active", value="active", default=scam_mode == "active",
+                                     description="Removes confirmed and likely scams, and reports them."),
+            ],
+            disabled=busy or scam_mode == "off",
+            row=3,
+        )
+
+        async def on_scam_mode(interaction: discord.Interaction):
+            await self._on_scam_mode(interaction, mode_select.values[0])
+
+        self._add(mode_select, on_scam_mode)
+
+        both_on = bool(s["alerts"] and s["honeypot"])
+        self._add(B(label="Quick setup", emoji="⚡", style=S.primary, disabled=busy or both_on, row=2), self._on_quick)
+        self._add(B(label="Sync blacklist", emoji="🔄", style=S.secondary, disabled=busy or not s["autoban"], row=2),
+                  self._on_sync)
+        self._add(B(label="Scan members", emoji="🔎", style=S.secondary, disabled=busy, row=2), self._on_scan)
+        self._add(B(emoji="🔃", style=S.secondary, disabled=busy, row=2), self._on_refresh)
+        self._add(B(emoji="✖️", style=S.secondary, disabled=busy, row=2), self._on_close)
+
+    async def refresh(self, interaction: discord.Interaction) -> None:
+        """Redraws the panel. The interaction must already be answered (deferred)."""
+        self.last = interaction
+        await self.load_scam()
+        self._build()
+        await interaction.edit_original_response(embed=await self.embed(), view=self)
+
+    async def _deny(self, interaction: discord.Interaction, permission: str) -> None:
+        await interaction.response.defer()
+        self.notice = f"❌ You need the **{permission}** permission to do that."
+        await self.refresh(interaction)
+
+    # ----- view plumbing -------------------------------------------------------
+    async def interaction_check(self, interaction: discord.Interaction) -> bool:
+        if interaction.user.id != self.user_id:
+            await interaction.response.send_message("This setup panel belongs to someone else. Run `/setup` yourself.",
+                                                    ephemeral=True)
+            return False
+        self.last = interaction
+        return True
+
+    async def on_timeout(self) -> None:
+        for item in self.children:
+            item.disabled = True
+        try:
+            await self.last.edit_original_response(view=self)
+        except discord.HTTPException:
+            pass
+
+    async def on_error(self, interaction: discord.Interaction, error: Exception, item) -> None:
+        traceback.print_exception(type(error), error, error.__traceback__)
+        self.busy = False
+        try:
+            if not interaction.response.is_done():
+                await interaction.response.defer()
+            self.notice = "❌ Something went wrong. Try again, or run `/setup` to start over."
+            await self.refresh(interaction)
+        except discord.HTTPException:
+            pass
+
+    # ----- modules -------------------------------------------------------------
+    async def make_alerts(self) -> str:
+        try:
+            channel = await deploy_alerts_feed(self.guild)
+        except discord.Forbidden:
+            return "❌ I couldn't create the alerts feed: I lack the **Manage Channels** permission."
+        except discord.HTTPException as exc:
+            return f"❌ Discord refused to create the alerts feed ({exc.status})."
+        return f"✅ Alerts feed created in {channel.mention}."
+
+    async def make_honeypot(self, raw_name: Optional[str]) -> str:
+        guild = self.guild
+        existing, _action, _legacy = honeypot_config(guild)
+        if existing:
+            return f"🪤 The honeypot is already active in {existing.mention}."
+        try:
+            channel = await deploy_honeypot(guild, raw_name, self.punishment)
+        except discord.Forbidden:
+            return "❌ I couldn't create the honeypot: I lack the **Manage Channels** permission."
+        except discord.HTTPException as exc:
+            return f"❌ Discord refused to create the honeypot channel ({exc.status})."
+        text = f"✅ Honeypot created in {channel.mention}. Punishment: **{core.HONEYPOT_ACTIONS[self.punishment]}**."
+        warning = honeypot_permission_warning(guild, self.punishment).strip()
+        return text + ("\n" + warning if warning else "")
+
+    async def _on_alerts(self, interaction: discord.Interaction):
+        if not self._can(interaction, "manage_channels"):
+            return await self._deny(interaction, "Manage Channels")
+        await interaction.response.defer()
+        existing = discord.utils.get(self.guild.text_channels, name=ALERT_CHANNEL_NAME)
+        if existing:
+            self.notice = (f"📢 The alerts feed is already running in {existing.mention}. "
+                           "To switch it off, delete that channel.")
+        else:
+            self.notice = await self.make_alerts()
+        await self.refresh(interaction)
+
+    async def _on_honeypot(self, interaction: discord.Interaction):
+        if not self._can(interaction, "manage_channels"):
+            return await self._deny(interaction, "Manage Channels")
+        channel, _action, _legacy = honeypot_config(self.guild)
+        if channel is None:
+            await interaction.response.send_modal(HoneypotNameModal(self))
+            return
+        await interaction.response.defer()
+        self.mode = "confirm_honeypot"
+        await self.refresh(interaction)
+
+    def _honeypot_off(self, delete_channel: bool):
+        async def callback(interaction: discord.Interaction):
+            if not self._can(interaction, "manage_channels"):
+                self.mode = "main"
+                return await self._deny(interaction, "Manage Channels")
+            await interaction.response.defer()
+            guild = self.guild
+            channel, _action, _legacy = honeypot_config(guild)
+            self.mode = "main"
+            if channel is None:
+                self.notice = "🪤 There's no honeypot to turn off."
+            else:
+                drop_honeypot(guild.id)
+                self.notice = "✅ The honeypot is **off**. Messages in that channel are no longer punished."
+                if delete_channel:
+                    try:
+                        await channel.delete(reason="CyberBot honeypot removed")
+                        self.notice += " The channel was deleted."
+                    except discord.HTTPException:
+                        self.notice += f" I couldn't delete {channel.mention}; you can delete it yourself."
+                else:
+                    self.notice += f" {channel.mention} is still there."
+            await self.refresh(interaction)
+        return callback
+
+    async def _back(self, interaction: discord.Interaction):
+        await interaction.response.defer()
+        self.mode = "main"
+        await self.refresh(interaction)
+
+    async def _on_punishment(self, interaction: discord.Interaction, choice: str):
+        if choice not in core.HONEYPOT_ACTIONS:
+            return await self._back(interaction)
+        guild = self.guild
+        channel, _action, _legacy = honeypot_config(guild)
+        if channel is not None and not self._can(interaction, "manage_channels"):
+            return await self._deny(interaction, "Manage Channels")
+        await interaction.response.defer()
+        self.punishment = choice
+        label = core.HONEYPOT_ACTIONS[choice]
+        if channel is None:
+            self.notice = f"🪤 Punishment set to **{label}**. It's used when you switch the honeypot on."
+        else:
+            row = core.get_guild_settings(guild.id)
+            notice_id = row["honeypot_notice_message_id"] if row is not None else None
+            notice_id = await refresh_honeypot_texts(channel, choice, notice_id)
+            save_honeypot(guild.id, channel.id, choice, notice_id)
+            self.notice = f"✅ {channel.mention} now punishes with **{label}**."
+            warning = honeypot_permission_warning(guild, choice).strip()
+            if warning:
+                self.notice += "\n" + warning
+        await self.refresh(interaction)
+
+    async def _on_autoban(self, interaction: discord.Interaction):
+        if not self._can(interaction, "ban_members"):
+            return await self._deny(interaction, "Ban Members")
+        await interaction.response.defer()
+        guild = self.guild
+        if core.autoban_enabled(guild.id):
+            core.set_autoban(guild.id, False)
+            self.notice = "✅ Pre-ban is **off**. Bans CyberBot already placed here stay until you lift them."
+        elif guild.me is None or not guild.me.guild_permissions.ban_members:
+            self.notice = "❌ I need the **Ban Members** permission here first."
+        else:
+            core.set_autoban(guild.id, True, interaction.user.id)
+            self.notice = (
+                "✅ Pre-ban is **on**. Anyone on the CyberBot blacklist is banned here by ID, including before "
+                "they join, with a generic reason. If an appeal is accepted, I lift the ban again.\n"
+                "Press **Sync blacklist** to ban everyone who is already listed."
             )
-            embed = discord.Embed(
-                title="🛡️ CyberBot Security Alerts Feed",
-                description="This channel receives real-time scam warnings and global threat advisories.",
-                color=0x3498DB,
+        await self.refresh(interaction)
+
+    async def _on_sync(self, interaction: discord.Interaction):
+        if not self._can(interaction, "ban_members"):
+            return await self._deny(interaction, "Ban Members")
+        await interaction.response.defer()
+        guild = self.guild
+        if not core.autoban_enabled(guild.id):
+            self.notice = "⚪ Switch pre-ban on first."
+            return await self.refresh(interaction)
+        if guild.me is None or not guild.me.guild_permissions.ban_members:
+            self.notice = "❌ I need the **Ban Members** permission here first."
+            return await self.refresh(interaction)
+        entries = core.blacklist_entries()
+        self.busy = True
+        self.notice = f"⏳ Syncing the blacklist ({len(entries)} IDs). This takes a moment…"
+        await self.refresh(interaction)
+        done = failed = 0
+        try:
+            for entry in entries:
+                if await preban_user(guild, entry["user_id"], entry["case_id"]):
+                    failed += 1
+                else:
+                    done += 1
+                await asyncio.sleep(0.4)
+        finally:
+            self.busy = False
+        self.notice = f"✅ Blacklist synced: **{done}** banned, **{failed}** couldn't be banned (of {len(entries)})."
+        await self.refresh(interaction)
+
+    async def _on_scan(self, interaction: discord.Interaction):
+        if not self._can(interaction, "administrator"):
+            return await self._deny(interaction, "Administrator")
+        await interaction.response.defer()
+        self.busy = True
+        self.notice = "⏳ Scanning members against the blacklist…"
+        await self.refresh(interaction)
+        try:
+            total, found = await audit_members(self.guild)
+        finally:
+            self.busy = False
+        if total == 0:
+            self.notice = "✅ Audit complete: the global scammer database is empty."
+        elif found:
+            self.notice = f"🚨 Found **{len(found)}** known threat actor(s) among your members. Details below."
+        else:
+            self.notice = "✅ Audit complete: no known threat actors among your current members."
+        await self.refresh(interaction)
+        if found:
+            report = discord.Embed(
+                title="🚨 Security Alert: Threat Actors Found in Server!",
+                description=core.clip("\n".join(found), 4000),
+                color=COLOR_ALERT,
                 timestamp=now(),
             )
-            embed.add_field(name="Status", value="🟢 Active & Monitoring", inline=True)
-            embed.set_footer(text="CyberBot Threat Intelligence")
-            welcome = await channel.send(embed=embed)
-            try:
-                await welcome.pin()
-            except Exception:
-                pass
-            await interaction.response.send_message(
-                f"✅ Successfully initialized the security alerts feed in {channel.mention}!", ephemeral=True)
-        except discord.Forbidden:
-            await interaction.response.send_message(
-                "❌ **Permission Error:** I lack the `Manage Channels` permission.", ephemeral=True)
-        except Exception as exc:
-            await interaction.response.send_message(f"❌ An unexpected error occurred: {exc}", ephemeral=True)
+            report.set_footer(text="CyberBot Security Audit")
+            await interaction.followup.send(embed=report, ephemeral=True)
 
-    @discord.ui.button(label="Configure Honeypot Trap", style=discord.ButtonStyle.danger, emoji="🪤")
-    async def setup_honeypot_button(self, interaction: discord.Interaction, button: discord.ui.Button):
-        guild = interaction.guild
-        existing, action, _legacy = honeypot_config(guild)
-        if existing:
-            await interaction.response.send_message(
-                f"⚠️ The honeypot trap channel is already active in {existing.mention} "
-                f"({core.HONEYPOT_ACTIONS[action]}).", ephemeral=True)
-            return
+    async def _on_scam(self, interaction: discord.Interaction):
+        if not self._can(interaction, "manage_guild"):
+            return await self._deny(interaction, "Manage Server")
+        await interaction.response.defer()
+        if self._scam["mode"] == "off":
+            self.notice = await antiscam.enable_for_guild(self.guild, interaction.user)
+        else:
+            self.notice = await antiscam.disable_for_guild(self.guild, interaction.user)
+        await self.refresh(interaction)
+
+    async def _on_scam_mode(self, interaction: discord.Interaction, value: str):
+        if not self._can(interaction, "manage_guild"):
+            return await self._deny(interaction, "Manage Server")
+        await interaction.response.defer()
+        self.notice = await antiscam.set_mode(self.guild, interaction.user, active=value == "active")
+        await self.refresh(interaction)
+
+    async def _on_quick(self, interaction: discord.Interaction):
+        if not self._can(interaction, "manage_channels"):
+            return await self._deny(interaction, "Manage Channels")
+        await interaction.response.defer()
+        s = self._state()
+        lines = []
+        if not s["alerts"]:
+            lines.append(await self.make_alerts())
+        if not s["honeypot"]:
+            lines.append(await self.make_honeypot(None))
+        if not s["autoban"]:
+            lines.append("🔨 Pre-ban is opt-in because it bans people automatically. Switch it on below if you want it.")
+        self.notice = "\n".join(lines)
+        await self.refresh(interaction)
+
+    async def _on_refresh(self, interaction: discord.Interaction):
+        await interaction.response.defer()
+        self.notice = None
+        await self.refresh(interaction)
+
+    async def _on_close(self, interaction: discord.Interaction):
+        await interaction.response.defer()
+        self.stop()
         try:
-            channel = await deploy_honeypot(guild, None, core.DEFAULT_HONEYPOT_ACTION)
-            await interaction.response.send_message(
-                f"✅ Successfully deployed the security honeypot trap in {channel.mention} "
-                f"(punishment: {core.HONEYPOT_ACTIONS[core.DEFAULT_HONEYPOT_ACTION]}). "
-                "Want another name or punishment? Use `/honeypot-create` or `/honeypot-punishment`."
-                + honeypot_permission_warning(guild, core.DEFAULT_HONEYPOT_ACTION),
-                ephemeral=True)
-        except discord.Forbidden:
-            await interaction.response.send_message(
-                "❌ **Permission Error:** I lack `Manage Channels` permissions.", ephemeral=True)
-        except Exception as exc:
-            await interaction.response.send_message(f"❌ An unexpected error occurred: {exc}", ephemeral=True)
+            await interaction.delete_original_response()
+        except discord.HTTPException:
+            pass
 
 
-@bot.tree.command(name="setup", description="[Admin Only] Open the CyberBot module control panel.")
+@bot.tree.command(name="setup", description="[Admin] Set up and manage every CyberBot module for this server.")
 @app_commands.allowed_installs(guilds=True, users=False)
 @app_commands.guild_only()
 @app_commands.checks.has_permissions(manage_channels=True)
 async def setup(interaction: discord.Interaction):
-    embed = discord.Embed(
-        title="⚙️ CyberBot Control Panel — Module Setup",
-        description=(
-            "Configure CyberBot security modules for your server by clicking the options below:\n\n"
-            "• 📢 **Security Alerts Feed:** Deploys `#cyberbot-alerts` for real-time threat advisories.\n"
-            "• 🪤 **Honeypot Trap:** Deploys a trap channel that punishes spambots (kick by default). "
-            "Customize it with `/honeypot-create` and `/honeypot-punishment`."
-        ),
-        color=0x2ECC71,
-    )
-    embed.set_footer(text="Select a module button below to configure your server.")
-    await interaction.response.send_message(embed=embed, view=SetupView(), ephemeral=True)
+    view = SetupView(interaction)
+    await view.load_scam()
+    view._build()
+    await interaction.response.send_message(embed=await view.embed(), view=view, ephemeral=True)
 
 
 @bot.tree.command(
@@ -2823,6 +3406,10 @@ async def alert(interaction: discord.Interaction, title: str, message: str):
     embed.add_field(name="🛡️ Action Required", value="Verify links & inform community.", inline=True)
     embed.set_footer(text="CyberBot Official Threat Intelligence")
 
+    try:
+        await asyncio.to_thread(antiscam_api.record_global_alert, title, message)  # shown on the dashboard
+    except Exception:
+        traceback.print_exc()
     success_count = 0
     fail_count = 0
     for guild in bot.guilds:
@@ -2901,183 +3488,6 @@ async def remove_scammer(interaction: discord.Interaction, user_id: str, lift_pr
 
 
 @bot.tree.command(
-    name="autoban",
-    description="[Admin] Pre-ban everyone on the CyberBot blacklist, now and whenever it grows.",
-)
-@app_commands.describe(
-    enabled="Turn pre-banning on or off for this server",
-    sync_now="When turning it on: also ban everyone already on the blacklist right now",
-)
-@app_commands.allowed_installs(guilds=True, users=False)
-@app_commands.guild_only()
-@app_commands.checks.has_permissions(ban_members=True)
-async def autoban(interaction: discord.Interaction, enabled: bool, sync_now: bool = False):
-    guild = interaction.guild
-    if not enabled:
-        core.set_autoban(guild.id, False)
-        await interaction.response.send_message(
-            "✅ Pre-ban is **off**. Bans CyberBot already placed here stay until you lift them.", ephemeral=True)
-        return
-    if not guild.me.guild_permissions.ban_members:
-        await interaction.response.send_message(
-            "❌ I need the **Ban Members** permission here first.", ephemeral=True)
-        return
-    await interaction.response.defer(ephemeral=True, thinking=True)
-    core.set_autoban(guild.id, True, interaction.user.id)
-    text = (
-        "✅ Pre-ban is **on**. Anyone on the CyberBot blacklist is banned here by ID, including before "
-        "they join, with a generic reason. If an appeal is accepted, I lift the ban again."
-    )
-    if sync_now:
-        entries = core.blacklist_entries()
-        done = failed = 0
-        for entry in entries:
-            problem = await preban_user(guild, entry["user_id"], entry["case_id"])
-            if problem:
-                failed += 1
-            else:
-                done += 1
-            await asyncio.sleep(0.4)
-        text += f"\nSynced the blacklist: {done} banned, {failed} could not be banned (of {len(entries)})."
-    await interaction.followup.send(text, ephemeral=True)
-
-
-@bot.tree.command(
-    name="honeypot-create",
-    description="[Admin] Create a honeypot channel with your own name and punishment.",
-)
-@app_commands.describe(
-    name="Channel name (default: security-honeypot)",
-    punishment="What happens to whoever posts there (default: kick)",
-)
-@app_commands.choices(punishment=HONEYPOT_CHOICES)
-@app_commands.allowed_installs(guilds=True, users=False)
-@app_commands.guild_only()
-@app_commands.checks.has_permissions(manage_channels=True)
-async def honeypot_create(
-    interaction: discord.Interaction,
-    name: Optional[app_commands.Range[str, 1, 100]] = None,
-    punishment: str = core.DEFAULT_HONEYPOT_ACTION,
-):
-    guild = interaction.guild
-    existing, action, _legacy = honeypot_config(guild)
-    if existing:
-        await interaction.response.send_message(
-            f"⚠️ A honeypot is already active in {existing.mention} ({core.HONEYPOT_ACTIONS[action]}). "
-            "Use `/honeypot-punishment` to change what it does, or `/honeypot-remove` first.",
-            ephemeral=True)
-        return
-    await interaction.response.defer(ephemeral=True, thinking=True)
-    try:
-        channel = await deploy_honeypot(guild, name, punishment)
-    except discord.Forbidden:
-        await interaction.followup.send("❌ **Permission Error:** I lack the `Manage Channels` permission.", ephemeral=True)
-        return
-    except discord.HTTPException as exc:
-        await interaction.followup.send(f"❌ Discord refused to create the channel ({exc.status}).", ephemeral=True)
-        return
-    await interaction.followup.send(
-        f"✅ Honeypot created in {channel.mention}. Punishment: **{core.HONEYPOT_ACTIONS[punishment]}**."
-        + honeypot_permission_warning(guild, punishment),
-        ephemeral=True)
-
-
-@bot.tree.command(
-    name="honeypot-punishment",
-    description="[Admin] Change what happens to whoever posts in the honeypot.",
-)
-@app_commands.describe(punishment="The new punishment")
-@app_commands.choices(punishment=HONEYPOT_CHOICES)
-@app_commands.allowed_installs(guilds=True, users=False)
-@app_commands.guild_only()
-@app_commands.checks.has_permissions(manage_channels=True)
-async def honeypot_punishment(interaction: discord.Interaction, punishment: str):
-    guild = interaction.guild
-    channel, _old, _legacy = honeypot_config(guild)
-    if channel is None:
-        await interaction.response.send_message(
-            "⚠️ There's no honeypot here yet. Create one with `/honeypot-create`.", ephemeral=True)
-        return
-    await interaction.response.defer(ephemeral=True, thinking=True)
-    row = core.get_guild_settings(guild.id)
-    notice_id = row["honeypot_notice_message_id"] if row is not None else None
-    notice_id = await refresh_honeypot_texts(channel, punishment, notice_id)
-    save_honeypot(guild.id, channel.id, punishment, notice_id)
-    await interaction.followup.send(
-        f"✅ {channel.mention} now punishes with: **{core.HONEYPOT_ACTIONS[punishment]}**."
-        + honeypot_permission_warning(guild, punishment),
-        ephemeral=True)
-
-
-@bot.tree.command(
-    name="honeypot-remove",
-    description="[Admin] Turn the honeypot off.",
-)
-@app_commands.describe(delete_channel="Also delete the honeypot channel (default: no)")
-@app_commands.allowed_installs(guilds=True, users=False)
-@app_commands.guild_only()
-@app_commands.checks.has_permissions(manage_channels=True)
-async def honeypot_remove(interaction: discord.Interaction, delete_channel: bool = False):
-    guild = interaction.guild
-    channel, _action, legacy = honeypot_config(guild)
-    if channel is None:
-        await interaction.response.send_message("⚠️ There's no honeypot configured here.", ephemeral=True)
-        return
-    drop_honeypot(guild.id)
-    text = "✅ The honeypot is **off**. Messages in that channel are no longer punished."
-    if delete_channel:
-        try:
-            await channel.delete(reason="CyberBot honeypot removed")
-            text += " The channel was deleted."
-        except discord.HTTPException:
-            text += f" I couldn't delete {channel.mention}; you can delete it yourself."
-    else:
-        text += f" {channel.mention} is still there; delete it if you don't need it."
-    await interaction.response.send_message(text, ephemeral=True)
-
-
-@bot.tree.command(
-    name="scan-members",
-    description="[Admin Only] Audit current server members against the global scammer database.",
-)
-@app_commands.allowed_installs(guilds=True, users=False)
-@app_commands.guild_only()
-@app_commands.checks.has_permissions(administrator=True)
-async def scan_members(interaction: discord.Interaction):
-    await interaction.response.defer(thinking=True, ephemeral=True)
-    data = core.load_scammers()
-    scammer_ids = {str(e.get("user_id")): e.get("reason", "") for e in data["scammers"]}
-    if not scammer_ids:
-        await interaction.followup.send(
-            "✅ Audit Complete: The global scammer database is currently empty.", ephemeral=True)
-        return
-
-    guild = interaction.guild
-    if not guild.chunked:
-        await guild.chunk()  # make sure the full member list is cached
-
-    found = []
-    for member in guild.members:
-        sid = str(member.id)
-        if sid in scammer_ids:
-            found.append(f"• {member} ({sid}) — Reason: {scammer_ids[sid]}")
-
-    if found:
-        embed = discord.Embed(
-            title="🚨 Security Alert: Threat Actors Found in Server!",
-            description=core.clip("\n".join(found), 4000),
-            color=0xFF0033,
-            timestamp=now(),
-        )
-        embed.set_footer(text="CyberBot Security Audit")
-        await interaction.followup.send(embed=embed, ephemeral=True)
-    else:
-        await interaction.followup.send(
-            "✅ Audit Complete: No known threat actors were detected among current server members.",
-            ephemeral=True)
-
-
-@bot.tree.command(
     name="security-status",
     description="Display the real-time security status and active modules for this server.",
 )
@@ -3093,7 +3503,7 @@ async def security_status(interaction: discord.Interaction):
     if honeypot_channel:
         honeypot_status = f"🟢 Active ({honeypot_channel.mention})\nPunishment: {core.HONEYPOT_ACTIONS[honeypot_action]}"
     elif _honeypot_cfg.get(guild.id, (None,))[0]:
-        honeypot_status = "🟠 The honeypot channel is missing. Run `/honeypot-create`."
+        honeypot_status = "🟠 The honeypot channel is missing. Run `/setup` to recreate it."
     else:
         honeypot_status = "🔴 Not Configured"
     if forum is None:
@@ -3102,7 +3512,7 @@ async def security_status(interaction: discord.Interaction):
         intake_status = f"🟢 Active ({forum.mention})"
     else:
         intake_status = "🟢 Active (review forum is in another server)"
-    autoban_status = "🟢 On" if core.autoban_enabled(guild.id) else "⚪ Off (turn on with `/autoban`)"
+    autoban_status = "🟢 On" if core.autoban_enabled(guild.id) else "⚪ Off (switch it on in `/setup`)"
 
     embed = discord.Embed(
         title=f"🛡️ CyberBot Security Dashboard — {guild.name}",
@@ -3121,7 +3531,7 @@ async def security_status(interaction: discord.Interaction):
     )
 
     if not alerts_channel or not honeypot_channel:
-        embed.set_footer(text="💡 Tip: Run /setup to quickly deploy missing security modules!")
+        embed.set_footer(text="💡 Tip: Run /setup to switch on the missing security modules!")
     else:
         embed.set_footer(text="CyberBot Threat Intelligence • All systems operational")
     await interaction.response.send_message(embed=embed, ephemeral=True)
@@ -3221,7 +3631,14 @@ async def on_message(message: discord.Message):
             await trigger_honeypot(message, action)
             return
 
+    antiscam.schedule(message)  # scans in the background, never delays the bot
     await bot.process_commands(message)
+
+
+@bot.event
+async def on_message_edit(before: discord.Message, after: discord.Message):
+    if after.guild is not None and isinstance(after.channel, (discord.TextChannel, discord.Thread, discord.VoiceChannel)):
+        antiscam.on_edit(before, after)
 
 
 @bot.event

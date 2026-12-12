@@ -1058,3 +1058,12 @@ def invite_usable(max_age: int, max_uses: int, uses: int, temporary: bool) -> bo
     if temporary or max_age != 0:
         return False
     return max_uses == 0 or uses < max_uses
+
+
+def presence_counts() -> dict:
+    """Totals for the bot's rotating status. reports = every report filed, cases = reports already reviewed."""
+    with closing(connect()) as conn:
+        reports = conn.execute("SELECT COUNT(*) FROM cases").fetchone()[0]
+        cases = conn.execute("SELECT COUNT(*) FROM cases WHERE status = ?", (STATUS_CLOSED,)).fetchone()[0]
+        support = conn.execute("SELECT COUNT(*) FROM chats").fetchone()[0]
+    return {"reports": int(reports), "cases": int(cases), "support": int(support)}
